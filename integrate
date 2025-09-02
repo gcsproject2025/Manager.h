@@ -1,0 +1,223 @@
+#include "GCSManager.h"
+#include "VehiclePawn.h"
+#include "FlightPathActor.h"
+#include "ChargingStation.h"
+#include "LatLonUtils.h"
+#include "Kismet/GameplayStatics.h"
+#include "TimerManager.h"
+#include "Engine/World.h"
+
+AGCSManager::AGCSManager()
+{
+  PrimaryActorTick.bCanEverTick = true;
+}
+
+void AGCSManager::BeginPlay()
+{
+  Super::BeginPlay();
+  SpawnInitialWorld();
+  // schedule first wakeup
+  const float First = FMath::FRandRange(WakeupMin, WakeupMax);
+  GetWorldTimerManager().SetTimer(FlightRequesterTimer, this, &AGCSManager::FlightRequesterWakeup, First, true, First);
+}
+
+void AGCSManager::Tick(float Delta)
+{
+  Super::Tick(Delta);
+  // optional: housekeeping
+}
+
+void AGCSManager::SpawnInitialWorld()
+{
+  if (!GetWorld()) return;
+
+  // Spawn stations
+  for (int32 i=0;i<NumStations;++i)
+  {
+    double Lat = FMath::FRandRange(-85.0, 85.0);
+    double Lon = FMath::FRandRange(-180.0, 180.0);
+    FVector Pos = ULatLonUtils::LatLonToWorld(Lat, Lon, GlobeRadius);
+    FActorSpawnParameters P;
+    AChargingStation* S = GetWorld()->SpawnActor<AChargingStation>(StationBP ? StationBP : AChargingStation::StaticClass(), Pos, FRotator::ZeroRotator, P);
+    if (S) {
+      S->StationID = FString::Printf(TEXT("STN_%d"), i);
+      Stations.Add(S);
+    }
+  }
+
+  // Spawn vehicles
+  for (int32 i=0;i<NumInitialVehicles;++i)
+  {
+    double Lat = FMath::FRandRange(-85.0, 85.0);
+    double Lon = FMath::FRandRange(-180.0, 180.0);
+    FVector Pos = ULatLonUtils::LatLonToWorld(Lat, Lon, GlobeRadius + 10.f);
+    FActorSpawnParameters P;
+    AVehiclePawn* V = GetWorld()->SpawnActor<AVehiclePawn>(VehicleBP ? VehicleBP : AVehiclePawn::StaticClass(), Pos, FRotator::ZeroRotator, P);
+    if (V) {
+      V->VehicleID = FString::Printf(TEXT("VHC_%d"), i);
+      V->BatteryPct = FMath::FRandRange(40.f, 100.f);
+      // Bind events
+      V->OnStatusReport.AddDynamic(this, &AGCSManager::HandleVehicleStatus);
+      V->OnLanded.AddDynamic(this, &AGCSManager::HandleVehicleLanded);
+      Vehicles.Add(V);
+    }
+  }
+}
+
+TArray<AVehiclePawn*> AGCSManager::FindIdleVehicles(int32 MaxCount)
+{
+  TArray<AVehiclePawn*> Result;
+  for (AVehiclePawn* V : Vehicles)
+  {
+    if (!V) continue;
+    if (V->State == EVehicleState::Stationed)
+    {
+      Result.Add(V);
+      if (Result.Num() >= MaxCount) break;
+    }
+  }
+  return Result;
+}
+
+void AGCSManager::FlightRequesterWakeup()
+{
+  int32 K = FMath::RandRange(BatchMin, BatchMax);
+  TArray<AVehiclePawn*> Idle = FindIdleVehicles(K);
+  for (AVehiclePawn* V : Idle)
+  {
+    GenerateAndAssignFlight(V);
+  }
+}
+
+void AGCSManager::GenerateAndAssignFlight(AVehiclePawn* Vehicle)
+{
+  if (!Vehicle || !GetWorld()) return;
+
+  // choose random destination on globe
+  double DestLat = FMath::FRandRange(-85.0, 85.0);
+  double DestLon = FMath::FRandRange(-180.0, 180.0);
+  FVector Start = Vehicle->GetActorLocation();
+  FVector End = ULatLonUtils::LatLonToWorld(DestLat, DestLon, GlobeRadius + 50.f);
+
+  // Attempt to find alt layer via deconfliction
+  int32 AltLayer = 0;
+  AFlightPathActor* Candidate = GenerateArcPath(Start, End, AltLayer, AltitudeStep * AltLayer);
+  if (!Candidate) return;
+
+  bool ok = DeconflictPath(Candidate, AltLayer);
+  if (!ok)
+  {
+    // if cannot deconflict now, delay start: simple strategy: destroy candidate and skip this wakeup
+    Candidate->Destroy();
+    return;
+  }
+  // Candidate has chosen alt-layer applied in DeconflictPath; assign to vehicle
+  if (Vehicle->AssignPath) // compile-time: ensure function exists
+  {
+    Vehicle->AssignPath(Candidate, Vehicle->CruiseSpeed);
+    FActiveFlight AF;
+    AF.VehicleID = Vehicle->VehicleID;
+    AF.Path = Candidate;
+    AF.StartTime = GetWorld()->GetTimeSeconds();
+    AF.AltLayer = AltLayer;
+    ActiveFlights.Add(AF);
+  }
+}
+
+AFlightPathActor* AGCSManager::GenerateArcPath(const FVector& StartWorld, const FVector& EndWorld, int32 AltLayer, float AltOffset)
+{
+  if (!GetWorld()) return nullptr;
+  FVector Mid = (StartWorld + EndWorld) * 0.5f;
+  Mid.Normalize();
+  // push outward from globe by offset relative to globe radius
+  FVector MidPos = Mid * (GlobeRadius + 500.f + AltOffset);
+  // optional: raise midpoint a bit more if start/end are close
+  TArray<FVector> Points;
+  Points.Add(StartWorld);
+  Points.Add(MidPos);
+  Points.Add(EndWorld);
+
+  FActorSpawnParameters P;
+  AFlightPathActor* Path = GetWorld()->SpawnActor<AFlightPathActor>(PathBP ? PathBP : AFlightPathActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, P);
+  if (Path)
+  {
+    Path->AltLayer = AltLayer;
+    Path->SetPoints(Points);
+  }
+  return Path;
+}
+
+bool AGCSManager::DeconflictPath(AFlightPathActor* CandidatePath, int32& OutAltLayer)
+{
+  if (!CandidatePath || !CandidatePath->Spline) return false;
+
+  const int32 MaxLayers = 6;
+  for (int32 layer = OutAltLayer; layer < MaxLayers; ++layer)
+  {
+    // apply altitude by repositioning mid point (simple)
+    FVector S = CandidatePath->Spline->GetLocationAtSplinePoint(0, ESplineCoordinateSpace::World);
+    FVector E = CandidatePath->Spline->GetLocationAtSplinePoint(2, ESplineCoordinateSpace::World);
+    FVector Mid = (S + E) * 0.5f;
+    Mid.Normalize();
+    FVector NewMid = Mid * (GlobeRadius + 500.f + layer * AltitudeStep);
+    TArray<FVector> NewPts{S, NewMid, E};
+    CandidatePath->SetPoints(NewPts);
+    // sample candidate
+    const float CandLen = CandidatePath->Spline->GetSplineLength();
+    const int32 Samples = 20;
+    bool conflict = false;
+    for (const FActiveFlight& AF : ActiveFlights)
+    {
+      if (!AF.Path || !AF.Path->Spline) continue;
+      // sample both splines and check min distance
+      for (int32 i=0;i<Samples && !conflict;++i)
+      {
+        float t1 = (float(i)/float(Samples-1)) * CandLen;
+        FVector P1 = CandidatePath->Spline->GetLocationAtDistanceAlongSpline(t1, ESplineCoordinateSpace::World);
+        float OtherLen = AF.Path->Spline->GetSplineLength();
+        float t2 = (float(i)/float(Samples-1)) * OtherLen;
+        FVector P2 = AF.Path->Spline->GetLocationAtDistanceAlongSpline(t2, ESplineCoordinateSpace::World);
+        float d = FVector::Dist(P1, P2);
+        if (d < MinSeparation)
+        {
+          conflict = true;
+          break;
+        }
+      }
+      if (conflict) break;
+    }
+    if (!conflict)
+    {
+      OutAltLayer = layer;
+      CandidatePath->AltLayer = layer;
+      return true;
+    }
+  }
+  return false;
+}
+
+void AGCSManager::HandleVehicleStatus(FString VehicleID, FVector Location, float BatteryPct, uint8 StateByte)
+{
+  // convert statebyte to EVehicleState if passed, or ignore
+  // For now: simple log
+  UE_LOG(LogTemp, Verbose, TEXT("Status %s loc=(%s) batt=%.1f"), *VehicleID, *Location.ToString(), BatteryPct);
+}
+
+void AGCSManager::HandleVehicleLanded(FString VehicleID, FVector Location, float BatteryPct)
+{
+  UE_LOG(LogTemp, Log, TEXT("Vehicle %s landed at %s battery=%.1f"), *VehicleID, *Location.ToString(), BatteryPct);
+  // serialize to SaveGame slot (simple immediate save)
+  UGCSSaveGame* SG = Cast<UGCSSaveGame>(UGameplayStatics::CreateSaveGameObject(UGCSSaveGame::StaticClass()));
+  if (!SG) return;
+  // collect current vehicles
+  for (AVehiclePawn* V : Vehicles)
+  {
+    if (!V) continue;
+    FSaveVehicle SV;
+    SV.VehicleID = V->VehicleID;
+    SV.Location = V->GetActorLocation();
+    SV.BatteryPct = V->BatteryPct;
+    SG->SavedVehicles.Add(SV);
+  }
+  UGameplayStatics::SaveGameToSlot(SG, TEXT("GCS_State"), 0);
+}
